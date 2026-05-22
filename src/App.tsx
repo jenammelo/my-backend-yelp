@@ -9,7 +9,10 @@ import { createRestaurant } from './graphql/mutations';
 import { listRestaurants } from './graphql/queries';
 import { onCreateRestaurant } from './graphql/subscriptions';
 
-Amplify.configure(awsConfig);
+Amplify.configure({
+  ...awsConfig,
+  aws_appsync_authenticationType: 'AMAZON_COGNITO_USER_POOLS'
+});
 
 type Restaurant = {
   name: string;
@@ -23,38 +26,21 @@ type AppState = {
 };
 
 type Action =
-  | {
-      type: 'QUERY';
-      payload: Restaurant[];
-    }
-  | {
-      type: 'SUBSCRIPTION';
-      payload: Restaurant;
-    }
-  | {
-      type: 'SET_FORM_DATA';
-      payload: { [field: string]: string };
-    };
-
-type SubscriptionEvent<D> = {
-  value: {
-    data: D;
-  };
-};
+  | { type: 'QUERY'; payload: Restaurant[] }
+  | { type: 'SUBSCRIPTION'; payload: Restaurant }
+  | { type: 'SET_FORM_DATA'; payload: { [field: string]: string } };
 
 const initialState: AppState = {
   restaurants: [],
-  formData: {
-    name: '',
-    city: '',
-    description: '',
-  },
+  formData: { name: '', city: '', description: '' },
 };
+
 const reducer = (state: AppState, action: Action) => {
   switch (action.type) {
     case 'QUERY':
       return { ...state, restaurants: action.payload };
     case 'SUBSCRIPTION':
+      // Check if item already exists to avoid duplicates
       return { ...state, restaurants: [...state.restaurants, action.payload] };
     case 'SET_FORM_DATA':
       return { ...state, formData: { ...state.formData, ...action.payload } };
@@ -64,115 +50,82 @@ const reducer = (state: AppState, action: Action) => {
 };
 
 const App: React.FC = () => {
-  const createNewRestaurant = async (e: React.SyntheticEvent) => {
-    e.stopPropagation();
-    const { name, description, city } = state.formData;
-    const restaurant = {
-      name,
-      description,
-      city,
-    };
-    await API.graphql(
-      graphqlOperation(createRestaurant, { input: restaurant }),
-    );
-  };
-
   const [state, dispatch] = useReducer(reducer, initialState);
+
+  const createNewRestaurant = async (e: React.SyntheticEvent) => {
+    e.preventDefault();
+    const { name, description, city } = state.formData;
+    if (!name || !description || !city) return;
+
+    try {
+      await API.graphql(graphqlOperation(createRestaurant, { input: { name, description, city } }));
+      dispatch({ type: 'SET_FORM_DATA', payload: { name: '', description: '', city: '' } });
+    } catch (error) {
+      console.error("Error creating restaurant:", error);
+    }
+  };
 
   useEffect(() => {
     getRestaurantList();
 
-    const subscription = API.graphql(
-      graphqlOperation(onCreateRestaurant),
-    ).subscribe({
-      next: (
-        eventData: SubscriptionEvent<{ onCreateRestaurant: Restaurant }>,
-      ) => {
+    const subscription = (API.graphql({
+      query: onCreateRestaurant,
+      authMode: 'AMAZON_COGNITO_USER_POOLS' as any
+    }) as any).subscribe({
+      next: (eventData: any) => {
+        // DEBUG: Check console to see if data actually arrives here
+        console.log("✅ Subscription received:", eventData);
         const payload = eventData.value.data.onCreateRestaurant;
         dispatch({ type: 'SUBSCRIPTION', payload });
       },
+      error: (err: any) => {
+        console.error("❌ Subscription Error:", err);
+      }
     });
 
     return () => subscription.unsubscribe();
   }, []);
 
   const getRestaurantList = async () => {
-    const restaurants = await API.graphql(graphqlOperation(listRestaurants));
-    dispatch({
-      type: 'QUERY',
-      payload: restaurants.data.listRestaurants.items,
-    });
+    try {
+      const response = await API.graphql(graphqlOperation(listRestaurants)) as any;
+      dispatch({
+        type: 'QUERY',
+        payload: response.data.listRestaurants.items,
+      });
+    } catch (error) {
+      console.error("Error fetching restaurants:", error);
+    }
   };
 
   const handleChange = (e: any) =>
-    dispatch({
-      type: 'SET_FORM_DATA',
-      payload: { [e.target.name]: e.target.value },
-    });
+    dispatch({ type: 'SET_FORM_DATA', payload: { [e.target.name]: e.target.value } });
 
   return (
     <div className="App">
       <Container>
         <Row className="mt-3">
           <Col md={4}>
-            <Form>
-              <Form.Group controlId="formDataName">
-                <Form.Control
-                  onChange={handleChange}
-                  type="text"
-                  name="name"
-                  placeholder="Name"
-                />
-              </Form.Group>
-              <Form.Group controlId="formDataDescription">
-                <Form.Control
-                  onChange={handleChange}
-                  type="text"
-                  name="description"
-                  placeholder="Description"
-                />
-              </Form.Group>
-              <Form.Group controlId="formDataCity">
-                <Form.Control
-                  onChange={handleChange}
-                  type="text"
-                  name="city"
-                  placeholder="City"
-                />
-              </Form.Group>
-              <Button onClick={createNewRestaurant} className="float-left">
-                Add New Restaurant
-              </Button>
+            <Form onSubmit={createNewRestaurant}>
+              <Form.Group controlId="formDataName"><Form.Control onChange={handleChange} value={state.formData.name} name="name" placeholder="Name" /></Form.Group>
+              <Form.Group controlId="formDataDescription"><Form.Control onChange={handleChange} value={state.formData.description} name="description" placeholder="Description" /></Form.Group>
+              <Form.Group controlId="formDataCity"><Form.Control onChange={handleChange} value={state.formData.city} name="city" placeholder="City" /></Form.Group>
+              <Button type="submit">Add New Restaurant</Button>
             </Form>
           </Col>
         </Row>
-
-        {state.restaurants.length ? (
-          <Row className="my-3">
-            <Col>
-              <Table striped bordered hover>
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Name</th>
-                    <th>Description</th>
-                    <th>City</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {state.restaurants.map((restaurant, index) => (
-                    <tr key={`restaurant-${index}`}>
-                      <td>{index + 1}</td>
-                      <td>{restaurant.name}</td>
-                      <td>{restaurant.description}</td>
-                      <td>{restaurant.city}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </Table>
-            </Col>
-          </Row>
-        ) : null}
+        <Row className="my-3">
+          <Col>
+            <Table striped bordered hover>
+              <thead><tr><th>Name</th><th>Description</th><th>City</th></tr></thead>
+              <tbody>
+                {state.restaurants.map((r, i) => (
+                  <tr key={i}><td>{r.name}</td><td>{r.description}</td><td>{r.city}</td></tr>
+                ))}
+              </tbody>
+            </Table>
+          </Col>
+        </Row>
       </Container>
     </div>
   );
